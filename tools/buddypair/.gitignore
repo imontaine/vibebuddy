@@ -1,0 +1,13 @@
+build/
+test-state/
+serials.txt
+*.log
+*.bin
+*.exe
+*.bak
+*.png
+*.json
+*.pdb
+*.wav
+*.zip
+.env*

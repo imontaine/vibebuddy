@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
+    /// BuddyPair silences this box's agent notifications independently of its volume.
+    pub mute_alerts: bool,
     /// Id of the announcement voice last written to the device; None means never written, so the built-in voice.
     pub voice: Option<String>,
     /// Whether the user is notified when the link has trouble: by the app on macOS, by the daemon elsewhere.
@@ -21,6 +23,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mute_alerts: false,
             voice: None,
             notify_link: true,
             check_updates: None,
@@ -121,6 +124,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("beacon-config-rt-{}", std::process::id()));
         let path = dir.join("nested").join("config.json");
         let config = Config {
+            mute_alerts: true,
             voice: Some("wanwanxiaohe".to_owned()),
             notify_link: false,
             check_updates: Some(false),

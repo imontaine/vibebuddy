@@ -34,6 +34,7 @@ mod voice;
 mod voice_keys;
 mod voice_writer;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::env;
 use std::io::IsTerminal;
@@ -81,12 +82,14 @@ struct AppState {
     transport: Arc<dyn Transport>,
     /// All agents share one aggregator: the device has just one screen and one little buddy.
     activities: Arc<Mutex<ActivityTracker>>,
+    codex_permissions: Arc<Mutex<PendingPermissions>>,
     /// Session title lookup and cache: Claude app session titles, Codex thread names and Antigravity app titles.
     titles: Arc<Mutex<SessionTitles>>,
     /// What the device looks like right now, pieced together from diagnostic lines.
     device: Arc<Mutex<DeviceState>>,
     hooks_seen: Arc<Mutex<HooksSeen>>,
     config: Arc<Mutex<Config>>,
+    mute_alerts: Arc<std::sync::atomic::AtomicBool>,
     config_path: Option<PathBuf>,
     /// Writing a voice pack or flashing firmware; only one at a time.
     operation: Arc<Mutex<Option<Operation>>>,
@@ -150,9 +153,11 @@ impl AppState {
         Self {
             transport,
             activities: Arc::new(Mutex::new(activities)),
+            codex_permissions: Arc::default(),
             titles: Arc::new(Mutex::new(titles)),
             device: Arc::new(Mutex::new(DeviceState::default())),
             hooks_seen: Arc::new(Mutex::new(HooksSeen::default())),
+            mute_alerts: Arc::new(std::sync::atomic::AtomicBool::new(config.mute_alerts)),
             config: Arc::new(Mutex::new(config)),
             config_path,
             operation: Arc::new(Mutex::new(None)),
@@ -219,13 +224,11 @@ impl AppState {
     }
 
     async fn save_config(&self, change: impl FnOnce(&mut Config)) {
-        let snapshot = {
-            let mut config = self.config.lock().await;
-            change(&mut config);
-            config.clone()
-        };
+        let mut config = self.config.lock().await;
+        change(&mut config);
+        self.mute_alerts.store(config.mute_alerts, std::sync::atomic::Ordering::Release);
         if let Some(path) = &self.config_path
-            && let Err(error) = snapshot.save(path)
+            && let Err(error) = config.save(path)
         {
             warn!(%error, path = %path.display(), "failed to save config");
         }
@@ -862,6 +865,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/status", get(get_status))
         .route("/v1/status/stream", get(status_stream))
         .route("/v1/config", get(get_config).put(put_config))
+        .route("/v1/alerts/mute", post(post_mute))
         .route("/v1/device/identify", post(post_identify))
         .route("/v1/device/volume", post(post_volume))
         .route("/v1/device/screens", post(post_screens))
@@ -1104,6 +1108,27 @@ async fn post_check_updates(State(state): State<AppState>) -> (StatusCode, Json<
     }
     state.check_updates.notify_one();
     (StatusCode::ACCEPTED, Json(ApiResponse { accepted: true, message: "checking for updates".to_owned() }))
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct AlertMute {
+    muted: bool,
+}
+
+async fn post_mute(State(state): State<AppState>, Json(request): Json<AlertMute>) -> (StatusCode, Json<AlertMute>) {
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.mute_alerts = request.muted;
+    if let Some(path) = &state.config_path
+        && let Err(error) = updated.save(path)
+    {
+        warn!(%error, "could not save alert mute");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(AlertMute { muted: config.mute_alerts }));
+    }
+    *config = updated;
+    state.mute_alerts.store(request.muted, std::sync::atomic::Ordering::Release);
+    state.notify_status();
+    (StatusCode::OK, Json(request))
 }
 
 async fn put_config(State(state): State<AppState>, Json(config): Json<Config>) -> Json<Config> {
@@ -1834,11 +1859,29 @@ async fn sweep_expired_activities(state: AppState) {
     }
 }
 
+// Apply at dispatch, including delayed Codex requests. Firmware 0.6.5 reads an explicit
+// announcement after suppress_audio, so remove the override while retaining the task cards.
+fn filter_alerts(state: &AppState, mut event: Event) -> Option<Event> {
+    if state.mute_alerts.load(std::sync::atomic::Ordering::Acquire) {
+        match event.event.as_str() {
+            "buddy.say" => return None,
+            "agent.input_required" | "agent.blocked" | "task.error" | "task.done" |
+            "task.start" | "agent.idle" => {
+                event.extra.insert("suppress_audio".into(), serde_json::json!(true));
+                event.extra.remove("announcement");
+            }
+            _ => {}
+        }
+    }
+    Some(event)
+}
+
 /// Shared path for background tasks sending events. A full queue or encoding failure is only logged and doesn't affect the next round.
 fn send_event(state: &AppState, event: Event) {
     // What the box shows changed, so the apps' picture of it (the Activities in the status) did too.
     state.notify_status();
     // The same line, occasion included, goes to every VibePlay: one announcement, one occasion (ADR-0025).
+    let Some(event) = filter_alerts(state, event) else { return };
     state.vibeplays.send(&event);
     match event.to_ndjson() {
         Ok(frame) => {
@@ -1854,6 +1897,9 @@ async fn post_event(
     State(state): State<AppState>,
     Json(event): Json<Event>,
 ) -> (StatusCode, Json<ApiResponse>) {
+    let Some(event) = filter_alerts(&state, event) else {
+        return (StatusCode::ACCEPTED, Json(ApiResponse { accepted: true, message: "announcement muted".into() }));
+    };
     let frame = match event.to_ndjson() {
         Ok(frame) => frame,
         Err(error) => {
@@ -1907,6 +1953,9 @@ async fn saw_hook(state: &AppState, slot: fn(&mut HooksSeen) -> &mut Option<chro
     state.notify_status();
 }
 
+const CODEX_PERMISSION_DELAY: Duration = Duration::from_secs(15);
+type PendingPermissions = HashMap<(String, Option<String>), tokio::task::AbortHandle>;
+
 async fn post_codex_hook(
     State(state): State<AppState>,
     Json(hook): Json<CodexHook>,
@@ -1922,6 +1971,47 @@ async fn post_codex_hook(
         );
     }
     saw_hook(&state, |seen| &mut seen.codex).await;
+
+    // Automatic approvals also emit PermissionRequest. Acknowledge immediately, but wait
+    // for a quiet turn before changing the card, counting an ask or playing a reminder.
+    let mut pending = state.codex_permissions.lock().await;
+    let name = hook.hook_event_name.as_str();
+    let whole_session = matches!(name, "UserPromptSubmit" | "SessionEnd");
+    if whole_session || matches!(name, "PostToolUse" | "Stop" | "Interrupt" | "PermissionRequest") {
+        pending.retain(|(session, turn), timer| {
+            let cancel = session == &hook.session_id
+                && (whole_session || turn.is_none() || hook.turn_id.is_none() || turn == &hook.turn_id);
+            if cancel {
+                timer.abort();
+            }
+            !cancel
+        });
+    }
+    if name == "PermissionRequest" {
+        let key = (hook.session_id.clone(), hook.turn_id.clone());
+        let delayed = state.clone();
+        let deadline = tokio::time::Instant::now() + CODEX_PERMISSION_DELAY;
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let mut pending = delayed.codex_permissions.lock().await;
+            let key = (hook.session_id.clone(), hook.turn_id.clone());
+            // A cancellation or replacement can race the timer waking up.
+            if pending.get(&key).map(tokio::task::AbortHandle::id) != Some(tokio::task::id()) {
+                return;
+            }
+            pending.remove(&key);
+            let _ = dispatch_codex_hook(delayed.clone(), hook).await;
+        });
+        pending.insert(key, timer.abort_handle());
+        return (
+            StatusCode::ACCEPTED,
+            Json(ApiResponse { accepted: true, message: "permission reminder pending".to_owned() }),
+        );
+    }
+    dispatch_codex_hook(state.clone(), hook).await
+}
+
+async fn dispatch_codex_hook(state: AppState, hook: CodexHook) -> (StatusCode, Json<ApiResponse>) {
     let event = {
         let mut tracker = state.activities.lock().await;
         let mut titles = state.titles.lock().await;
@@ -2548,6 +2638,102 @@ mod tests {
             SessionTitles::disabled(),
             None,
         )
+    }
+
+    async fn codex_event(state: &AppState, session: &str, turn: Option<&str>, name: &str) {
+        let hook = serde_json::from_value(serde_json::json!({
+            "session_id": session, "turn_id": turn, "hook_event_name": name,
+            "has_transcript": true, "response_kind": "input_required"
+        })).unwrap();
+        let (status, _) = post_codex_hook(State(state.clone()), Json(hook)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    async fn elapse(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn muted_alerts_keep_visuals_and_silence_pending_permissions() {
+        let transport = Arc::new(RecordingTransport::default());
+        let state = test_state(transport.clone());
+        codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+        let (code, _) = post_mute(State(state.clone()), Json(AlertMute { muted: true })).await;
+        assert_eq!(code, StatusCode::OK);
+        send_event(&state, Event::named("buddy.say"));
+        assert!(transport.events().is_empty());
+        elapse(16).await;
+        let alert = transport.events().pop().unwrap();
+        assert_eq!(alert.event, "agent.input_required");
+        assert_eq!(alert.extra["suppress_audio"], true);
+        assert_eq!(state.activities.lock().await.today().asks, 1);
+        for name in ["task.done", "task.error", "agent.blocked", "task.start", "agent.idle"] {
+            let mut event = Event::named(name);
+            event.extra.insert("announcement".into(), serde_json::json!("done"));
+            event.extra.insert("tasks_total".into(), serde_json::json!(2));
+            send_event(&state, event);
+            let sent = transport.events().pop().unwrap();
+            assert_eq!(sent.event, name);
+            assert_eq!(sent.extra["suppress_audio"], true);
+            assert_eq!(sent.extra["tasks_total"], 2);
+            assert!(!sent.extra.contains_key("announcement"));
+        }
+        send_event(&state, Event::named("device.identify"));
+        assert!(!transport.events().last().unwrap().extra.contains_key("suppress_audio"));
+        let _ = post_mute(State(state.clone()), Json(AlertMute { muted: false })).await;
+        send_event(&state, Event::named("task.done"));
+        assert!(!transport.events().last().unwrap().extra.contains_key("suppress_audio"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_permission_waits_for_fifteen_quiet_seconds() {
+        let transport = Arc::new(RecordingTransport::default());
+        let state = test_state(transport.clone());
+        let start = tokio::time::Instant::now();
+        codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        elapse(5).await;
+        codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+        elapse(14).await;
+        assert!(transport.events().is_empty());
+        assert_eq!(state.activities.lock().await.today().asks, 0);
+        elapse(1).await;
+        assert_eq!(state.activities.lock().await.today().asks, 1);
+        assert_eq!(transport.events().last().unwrap().event, "agent.input_required");
+        assert!(state.codex_permissions.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_progress_or_session_exit_cancels_the_reminder() {
+        for event in ["PostToolUse", "Interrupt", "SessionEnd", "UserPromptSubmit"] {
+            let state = test_state(Arc::new(RecordingTransport::default()));
+            codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+            elapse(5).await;
+            let turn = match event {
+                "UserPromptSubmit" => Some("2"),
+                "SessionEnd" | "Interrupt" => None,
+                _ => Some("1"),
+            };
+            codex_event(&state, "a", turn, event).await;
+            elapse(16).await;
+            assert_eq!(state.activities.lock().await.today().asks, 0, "{event}");
+            assert!(state.codex_permissions.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_question_is_immediate_and_other_turns_keep_their_timers() {
+        let state = test_state(Arc::new(RecordingTransport::default()));
+        for (session, turn) in [("a", Some("1")), ("a", Some("2")), ("b", None)] {
+            codex_event(&state, session, turn, "PermissionRequest").await;
+        }
+        codex_event(&state, "a", Some("1"), "Stop").await;
+        assert_eq!(state.activities.lock().await.today().asks, 1);
+        assert_eq!(state.codex_permissions.lock().await.len(), 2);
+        elapse(16).await;
+        assert_eq!(state.activities.lock().await.today().asks, 3);
+        assert!(state.codex_permissions.lock().await.is_empty());
     }
 
     /// A state with a fake VibePlay paired and connected (ADR-0025).
@@ -3392,7 +3578,7 @@ mod tests {
             SessionTitles::disabled(),
             Some(path.clone()),
         );
-        let wanted = Config { voice: Some("hsiaochen".to_owned()), notify_link: false, check_updates: Some(true), relay: false };
+        let wanted = Config { voice: Some("hsiaochen".to_owned()), notify_link: false, check_updates: Some(true), relay: false, mute_alerts: false };
         let Json(returned) = put_config(State(state.clone()), Json(wanted.clone())).await;
         assert_eq!(returned, wanted);
         assert_eq!(Config::load(&path), wanted);
