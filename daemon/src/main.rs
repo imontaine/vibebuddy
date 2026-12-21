@@ -34,6 +34,7 @@ mod voice;
 mod voice_keys;
 mod voice_writer;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::env;
 use std::io::IsTerminal;
@@ -81,6 +82,7 @@ struct AppState {
     transport: Arc<dyn Transport>,
     /// All agents share one aggregator: the device has just one screen and one little buddy.
     activities: Arc<Mutex<ActivityTracker>>,
+    codex_permissions: Arc<Mutex<PendingPermissions>>,
     /// Session title lookup and cache: Claude app session titles, Codex thread names and Antigravity app titles.
     titles: Arc<Mutex<SessionTitles>>,
     /// What the device looks like right now, pieced together from diagnostic lines.
@@ -150,6 +152,7 @@ impl AppState {
         Self {
             transport,
             activities: Arc::new(Mutex::new(activities)),
+            codex_permissions: Arc::default(),
             titles: Arc::new(Mutex::new(titles)),
             device: Arc::new(Mutex::new(DeviceState::default())),
             hooks_seen: Arc::new(Mutex::new(HooksSeen::default())),
@@ -1907,6 +1910,9 @@ async fn saw_hook(state: &AppState, slot: fn(&mut HooksSeen) -> &mut Option<chro
     state.notify_status();
 }
 
+const CODEX_PERMISSION_DELAY: Duration = Duration::from_secs(15);
+type PendingPermissions = HashMap<(String, Option<String>), tokio::task::AbortHandle>;
+
 async fn post_codex_hook(
     State(state): State<AppState>,
     Json(hook): Json<CodexHook>,
@@ -1922,6 +1928,47 @@ async fn post_codex_hook(
         );
     }
     saw_hook(&state, |seen| &mut seen.codex).await;
+
+    // Automatic approvals also emit PermissionRequest. Acknowledge immediately, but wait
+    // for a quiet turn before changing the card, counting an ask or playing a reminder.
+    let mut pending = state.codex_permissions.lock().await;
+    let name = hook.hook_event_name.as_str();
+    let whole_session = matches!(name, "UserPromptSubmit" | "SessionEnd");
+    if whole_session || matches!(name, "PostToolUse" | "Stop" | "Interrupt" | "PermissionRequest") {
+        pending.retain(|(session, turn), timer| {
+            let cancel = session == &hook.session_id
+                && (whole_session || turn.is_none() || hook.turn_id.is_none() || turn == &hook.turn_id);
+            if cancel {
+                timer.abort();
+            }
+            !cancel
+        });
+    }
+    if name == "PermissionRequest" {
+        let key = (hook.session_id.clone(), hook.turn_id.clone());
+        let delayed = state.clone();
+        let deadline = tokio::time::Instant::now() + CODEX_PERMISSION_DELAY;
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let mut pending = delayed.codex_permissions.lock().await;
+            let key = (hook.session_id.clone(), hook.turn_id.clone());
+            // A cancellation or replacement can race the timer waking up.
+            if pending.get(&key).map(tokio::task::AbortHandle::id) != Some(tokio::task::id()) {
+                return;
+            }
+            pending.remove(&key);
+            let _ = dispatch_codex_hook(delayed.clone(), hook).await;
+        });
+        pending.insert(key, timer.abort_handle());
+        return (
+            StatusCode::ACCEPTED,
+            Json(ApiResponse { accepted: true, message: "permission reminder pending".to_owned() }),
+        );
+    }
+    dispatch_codex_hook(state.clone(), hook).await
+}
+
+async fn dispatch_codex_hook(state: AppState, hook: CodexHook) -> (StatusCode, Json<ApiResponse>) {
     let event = {
         let mut tracker = state.activities.lock().await;
         let mut titles = state.titles.lock().await;
@@ -2548,6 +2595,70 @@ mod tests {
             SessionTitles::disabled(),
             None,
         )
+    }
+
+    async fn codex_event(state: &AppState, session: &str, turn: Option<&str>, name: &str) {
+        let hook = serde_json::from_value(serde_json::json!({
+            "session_id": session, "turn_id": turn, "hook_event_name": name,
+            "has_transcript": true, "response_kind": "input_required"
+        })).unwrap();
+        let (status, _) = post_codex_hook(State(state.clone()), Json(hook)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    async fn elapse(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_permission_waits_for_fifteen_quiet_seconds() {
+        let transport = Arc::new(RecordingTransport::default());
+        let state = test_state(transport.clone());
+        let start = tokio::time::Instant::now();
+        codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        elapse(5).await;
+        codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+        elapse(14).await;
+        assert!(transport.events().is_empty());
+        assert_eq!(state.activities.lock().await.today().asks, 0);
+        elapse(1).await;
+        assert_eq!(state.activities.lock().await.today().asks, 1);
+        assert_eq!(transport.events().last().unwrap().event, "agent.input_required");
+        assert!(state.codex_permissions.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_progress_or_session_exit_cancels_the_reminder() {
+        for event in ["PostToolUse", "Interrupt", "SessionEnd", "UserPromptSubmit"] {
+            let state = test_state(Arc::new(RecordingTransport::default()));
+            codex_event(&state, "a", Some("1"), "PermissionRequest").await;
+            elapse(5).await;
+            let turn = match event {
+                "UserPromptSubmit" => Some("2"),
+                "SessionEnd" | "Interrupt" => None,
+                _ => Some("1"),
+            };
+            codex_event(&state, "a", turn, event).await;
+            elapse(16).await;
+            assert_eq!(state.activities.lock().await.today().asks, 0, "{event}");
+            assert!(state.codex_permissions.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_question_is_immediate_and_other_turns_keep_their_timers() {
+        let state = test_state(Arc::new(RecordingTransport::default()));
+        for (session, turn) in [("a", Some("1")), ("a", Some("2")), ("b", None)] {
+            codex_event(&state, session, turn, "PermissionRequest").await;
+        }
+        codex_event(&state, "a", Some("1"), "Stop").await;
+        assert_eq!(state.activities.lock().await.today().asks, 1);
+        assert_eq!(state.codex_permissions.lock().await.len(), 2);
+        elapse(16).await;
+        assert_eq!(state.activities.lock().await.today().asks, 3);
+        assert!(state.codex_permissions.lock().await.is_empty());
     }
 
     /// A state with a fake VibePlay paired and connected (ADR-0025).

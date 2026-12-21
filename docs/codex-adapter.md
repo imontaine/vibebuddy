@@ -9,12 +9,14 @@ VibeBuddy uses this mapping:
 | Codex Hook | VibeBuddy state |
 | --- | --- |
 | `UserPromptSubmit` | Working |
-| `PermissionRequest` | Needs input |
+| `PermissionRequest` | Needs input after 15 seconds of silence on that turn |
 | `PostToolUse` | Back to working |
 | `Stop` (the reply is waiting for the user to answer) | Needs input |
 | `Stop` (any other reply) | Done |
 | `Interrupt` | Idle, titled `INTERRUPTED`; not falsely reported as success |
 | `SessionEnd` | Idle |
+
+The daemon acknowledges permission hooks immediately. Each new request on a turn restarts its timer. Tool completion, a reply or an interruption cancels it. A new prompt or session end clears that session's timers. Direct questions still alert immediately. An automatically approved tool that takes longer than 15 seconds can still trigger a reminder because Codex reports tool completion after the tool finishes.
 
 `vibebuddyd` aggregates multiple sessions: task cards are ordered by most recent activity, up to 3; a session that needs input takes priority in controlling the pet's expression. An activity's identity is determined by `session_id` together with `turn_id`. For every tracked turn that isn't waiting for the user to answer, its `Stop` produces one completion notification, even if the screen still needs to show other tasks that are working; repeated `Stop`s for the same turn are not announced again. A turn that is waiting for an answer stays in needs input and switches back to working when the user submits the next message. When other tasks cause the cards to refresh, the screen still shows needs input, but the same input reminder is not played again.
 
