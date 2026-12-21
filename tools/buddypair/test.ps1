@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $exe = Join-Path $PSScriptRoot $(if ($Stage) { 'build\BuddyPair.next.exe' } else { 'build\BuddyPair.exe' })
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $compiler /nologo /codepage:65001 /optimize+ /target:exe /win32manifest:BuddyPair.manifest /main:AppearanceTests /out:build\AppearanceTests.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll BuddyPair.cs Router.cs Appearance.cs DeviceLook.cs Characters.cs AppearanceTests.cs
+& $compiler /nologo /codepage:65001 /optimize+ /target:exe /win32manifest:BuddyPair.manifest /main:AppearanceTests /out:build\AppearanceTests.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll BuddyPair.cs Router.cs Appearance.cs DeviceLook.cs Characters.cs PairSetup.cs AppearanceTests.cs
 if ($LASTEXITCODE) { throw 'Appearance tests did not compile' }
 Copy-Item -LiteralPath "$exe.config" -Destination 'build\AppearanceTests.exe.config' -Force
 & .\build\AppearanceTests.exe

@@ -172,6 +172,11 @@ static class AppearanceTests
                 } else Check(lib.Build(face,voice,out query,out written).Length > 1024, "robot");
             }
             string idA = "F00000000001", idB = "F00000000002";
+            Check(PairSetup.Assignments(idA + "  (USB A)", idB.ToLowerInvariant()).SequenceEqual(new[] {idA,idB}), "USB order");
+            try { PairSetup.Assignments(idA, idA.ToLowerInvariant()); throw new Exception("Duplicate serial accepted"); }
+            catch (InvalidDataException) {}
+            try { PairSetup.Assignments("", idB); throw new Exception("Empty serial accepted"); }
+            catch (InvalidDataException) {}
             var a = new Box("Claude", idA, 18332);
             var b = new Box("Codex", idB, 18333);
             var saved = lib.Items.FirstOrDefault(x => x.Made) ?? lib.Items.First(x => x.StockVoice);

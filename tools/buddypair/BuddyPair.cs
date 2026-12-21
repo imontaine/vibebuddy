@@ -289,15 +289,25 @@ static class Program
                     if (!test) show.Set();
                     return 0;
                 }
-                if (!File.Exists(Service)) throw new FileNotFoundException("Build BuddyPair.Service.exe first. See the setup guide.");
-                if (!File.Exists(Daemon)) throw new FileNotFoundException("Install VibeBuddy for Windows first.");
+                if (!File.Exists(Service)) throw new FileNotFoundException("BuddyPair.Service.exe is missing. Reinstall BuddyPair.");
+                if (!File.Exists(Daemon)) throw new FileNotFoundException("Install VibeBuddy for Windows first. Connect both agents in VibeBuddy, quit it from the tray, then reopen BuddyPair.");
                 string settings = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "serials.txt");
-                var ids = test ? new[]{"F00000000001","F00000000002"} : File.ReadAllLines(settings);
-                if (ids.Length != 2 || Normalize(ids[0]) == Normalize(ids[1])) throw new InvalidDataException("Two distinct USB serials are required.");
+                InitializeDisplay();
+                var ids = test ? new[]{"F00000000001","F00000000002"} :
+                    File.Exists(settings) ? File.ReadAllLines(settings) : new string[0];
+                bool configure = ids.Length != 2 || args.Contains("--assign");
+                if (!configure) {
+                    try { configure = Normalize(ids[0]) == Normalize(ids[1]); }
+                    catch (InvalidDataException) { configure = true; }
+                }
+                if (!test && configure) {
+                    using (var setup = new PairSetup(settings, ids))
+                        if (setup.ShowDialog() != DialogResult.OK) return 0;
+                    ids = File.ReadAllLines(settings);
+                }
                 ServicePointManager.Expect100Continue = false;
                 ServicePointManager.DefaultConnectionLimit = 16;
                 ThreadPool.SetMinThreads(8, 8);
-                InitializeDisplay();
                 int port = test ? 17331 : 7331;
                 var a = new Box("Claude", Normalize(ids[0]), port+1);
                 var b = new Box("Codex", Normalize(ids[1]), port+2);
@@ -329,7 +339,11 @@ static class Program
                     b.Appearance.Click += delegate { open(b); };
                     menu.Items.AddRange(new ToolStripItem[]{memory, new ToolStripSeparator(), a.Menu, b.Menu, new ToolStripSeparator()});
                     menu.Items.Add("Open status log", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Home, "status.log") + "\""); });
-                    menu.Items.Add("Open serial assignments", null, delegate { Process.Start("notepad.exe", "\"" + settings + "\""); });
+                    menu.Items.Add("Reassign boxes…", null, delegate {
+                        using (var setup = new PairSetup(settings, ids, true))
+                            if (setup.ShowDialog() == DialogResult.OK)
+                                MessageBox.Show("Quit BuddyPair and reopen it to use the new assignments.", "BuddyPair");
+                    });
                     menu.Items.Add("Quit BuddyPair", null, delegate {
                         if (a.Writing || b.Writing) {
                             MessageBox.Show("Wait for the box to finish saving before quitting.", "BuddyPair");
